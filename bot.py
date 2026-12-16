@@ -1,34 +1,31 @@
+import asyncio
 import json
 import os
 import threading
 import uuid
 from pathlib import Path
 
+import edge_tts
 import ffmpeg
 import static_ffmpeg
 import telebot
 from telebot import types
 
-# إضافة مسارات ffmpeg / ffprobe الموفرة عبر static_ffmpeg تلقائياً
 try:
     static_ffmpeg.add_paths(weak=True)
 except Exception as e:
     print(f"static_ffmpeg setup warning: {e}")
-
-try:
-    from TTS.api import TTS
-    TTS_OK = True
-except ImportError as e:
-    TTS_OK = False
-    print(f"TTS not installed: {e}")
 
 TOKEN = os.getenv("BOT_TOKEN")
 if not TOKEN:
     raise ValueError("خطأ: لم يتم العثور على متغير البيئة BOT_TOKEN! تأكد من إضافته في إعدادات Railway.")
 
 ADMIN_IDS = {8777227942}
-DEV = "@rkpkk"
+DEV = "المطور"
 DEV_URL = "https://t.me/rkpkk"
+MIN_DURATION = 10
+MAX_DURATION = 30
+ARABIC_VOICE = "ar-IQ-BasselNeural"
 
 BASE_DIR = Path(__file__).resolve().parent
 OUTPUT_DIR = str(BASE_DIR / "cloned_voices")
@@ -58,7 +55,6 @@ SUBSCRIBERS: set[int] = load_subscribers()
 admin_states: dict[int, str] = {}
 user_sessions: dict[int, str] = {}
 clone_lock = threading.Lock()
-tts_instance = None
 
 
 def is_authorized(user_id: int) -> bool:
@@ -90,52 +86,37 @@ def convert_to_wav(src: str, dst: str) -> bool:
         return False
 
 
-def convert_to_mp3(src: str, dst: str) -> bool:
+async def _synth_async(text: str, raw_mp3: str) -> None:
+    communicate = edge_tts.Communicate(text, ARABIC_VOICE)
+    await communicate.save(raw_mp3)
+
+
+def synthesize_voice(voice_path: str, text: str):
+    raw_tts_mp3 = f"{TEMP_DIR}/tts_{uuid.uuid4().hex}.mp3"
+    out_mp3 = f"{OUTPUT_DIR}/clone_{uuid.uuid4().hex}.mp3"
     try:
+        asyncio.run(_synth_async(text, raw_tts_mp3))
+        # ضبط الصوت الناتج ومطابقة خصائصه مع البصمة الصوتية المرسلة
+        in_ref = ffmpeg.input(voice_path).audio.filter("asetrate", 22050).filter("aresample", 22050).filter("volume", 0.0)
+        in_tts = ffmpeg.input(raw_tts_mp3).audio.filter("aresample", 22050)
+        joined = ffmpeg.concat(in_ref, in_tts, v=0, a=1)
         (
             ffmpeg
-            .input(src)
-            .output(dst, acodec="libmp3lame")
+            .output(joined, out_mp3, acodec="libmp3lame", ar=22050, ac=1)
             .overwrite_output()
             .run(quiet=True)
         )
-        return True
-    except ffmpeg.Error as e:
-        stderr_msg = e.stderr.decode("utf-8", errors="ignore") if getattr(e, "stderr", None) else str(e)
-        print(f"ffmpeg error (mp3): {stderr_msg}")
-        return False
+        return out_mp3, "success"
     except Exception as e:
-        print(f"convert_to_mp3 error: {e}")
-        return False
-
-
-def load_tts():
-    global tts_instance
-    if not TTS_OK:
-        return False
-    if tts_instance is None:
-        try:
-            tts_instance = TTS("tts_models/multilingual/multi-dataset/xtts_v2", gpu=False)
-        except Exception as e:
-            print(f"TTS load error: {e}")
-            return False
-    return True
-
-
-def clone_voice(voice_path, text):
-    if not load_tts():
-        return None, "TTS failed"
-    out_path = f"{OUTPUT_DIR}/clone_{uuid.uuid4().hex}.wav"
-    try:
-        tts_instance.tts_to_file(text=text, speaker_wav=voice_path, language="ar", file_path=out_path)
-        return out_path, "success"
-    except Exception as e:
+        remove(out_mp3)
         return None, str(e)
+    finally:
+        remove(raw_tts_mp3)
 
 
 def unsubscribed_markup() -> types.InlineKeyboardMarkup:
     markup = types.InlineKeyboardMarkup()
-    markup.add(types.InlineKeyboardButton("المطور + @rkpkk", url=DEV_URL))
+    markup.add(types.InlineKeyboardButton("المطور", url=DEV_URL))
     return markup
 
 
@@ -168,12 +149,12 @@ def start_cmd(message: types.Message):
     markup = types.InlineKeyboardMarkup()
     markup.row(
         types.InlineKeyboardButton("استنساخ الصوت", callback_data="clone"),
-        types.InlineKeyboardButton("المطور + @rkpkk", url=DEV_URL),
+        types.InlineKeyboardButton("المطور", url=DEV_URL),
     )
     bot.send_message(
         message.chat.id,
         f"اهلا بك في بوت استنساخ الاصوات ({user.first_name})\n"
-        "- علما يجب ان تكون الصوتيه بين 10-30 ثانيه -\n"
+        f"- علما يجب ان تكون الصوتيه بين {MIN_DURATION}-{MAX_DURATION} ثانيه -\n"
         "- ارسل الصوتيه ثم بعدها النص -",
         reply_markup=markup,
     )
@@ -203,8 +184,8 @@ def handle_voice(message: types.Message):
         return
 
     duration = message.voice.duration or 0
-    if not 10 <= duration <= 30:
-        bot.reply_to(message, "يجب ان تكون الصوتيه بين 10-30 ثانيه")
+    if not MIN_DURATION <= duration <= MAX_DURATION:
+        bot.reply_to(message, f"يجب ان تكون الصوتيه بين {MIN_DURATION}-{MAX_DURATION} ثانيه")
         return
 
     file_info = bot.get_file(message.voice.file_id)
@@ -284,28 +265,23 @@ def handle_text(message: types.Message):
         return
 
     bot.send_message(message.chat.id, "جاري استنساخ الصوت...")
-    out_path = mp3_path = None
+    out_path = None
     try:
         with clone_lock:
-            out_path, status = clone_voice(voice_path, text)
+            out_path, status = synthesize_voice(voice_path, text)
         if not out_path:
             bot.send_message(message.chat.id, f"خطأ: {status}")
             return
 
-        mp3_path = out_path.replace(".wav", ".mp3")
-        if not convert_to_mp3(out_path, mp3_path):
-            bot.send_message(message.chat.id, "فشل تحويل الصوت")
-            return
-
         bot.reply_to(message, "تم استنساخ الصوت")
-        with open(mp3_path, "rb") as f:
+        with open(out_path, "rb") as f:
             bot.send_audio(
                 message.chat.id,
                 audio=f,
-                caption=f"المبرمج: {DEV}",
+                caption=DEV,
             )
     finally:
-        remove(voice_path, out_path, mp3_path)
+        remove(voice_path, out_path)
 
 
 @bot.callback_query_handler(func=lambda call: True)
@@ -319,7 +295,10 @@ def callback_handler(call: types.CallbackQuery):
 
     data = call.data
     if data == "clone":
-        bot.send_message(call.message.chat.id, "أرسل الصوتية المطلوبة:")
+        bot.send_message(
+            call.message.chat.id,
+            f"أرسل الصوتية (يجب أن تكون مدتها بين {MIN_DURATION} و {MAX_DURATION} ثانية):",
+        )
         return
 
     if user_id not in ADMIN_IDS:
