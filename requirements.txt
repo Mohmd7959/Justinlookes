@@ -1,0 +1,10 @@
+python-telegram-bot
+TTS
+torch
+torchaudio
+transformers
+ffmpeg-python
+imageio-ffmpeg
+ffmpeg-python
+ffmpeg
+static_ffmpeg
