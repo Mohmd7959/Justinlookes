@@ -1,19 +1,12 @@
-import asyncio
 import json
 import os
 import subprocess
+import threading
 import uuid
 from pathlib import Path
 
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import (
-    Application,
-    CommandHandler,
-    MessageHandler,
-    CallbackQueryHandler,
-    filters,
-    ContextTypes,
-)
+import telebot
+from telebot import types
 
 try:
     from TTS.api import TTS
@@ -55,8 +48,10 @@ def save_subscribers(subs: set[int]) -> None:
 
 
 SUBSCRIBERS: set[int] = load_subscribers()
-# حالات انتظار إدخال الآيدي للأدمن: {admin_id: "add_sub" | "remove_sub"}
 admin_states: dict[int, str] = {}
+user_sessions: dict[int, str] = {}
+clone_lock = threading.Lock()
+tts_instance = None
 
 
 def is_authorized(user_id: int) -> bool:
@@ -69,204 +64,226 @@ def remove(*paths):
             os.remove(path)
 
 
-class AudioProcessor:
-    @staticmethod
-    def convert(src, dst, *options):
-        try:
-            subprocess.run(["ffmpeg", "-y", "-i", src, *options, dst], capture_output=True, check=True)
-            return True
-        except (OSError, subprocess.CalledProcessError) as e:
-            print(f"ffmpeg error: {e}")
-            return False
-
-
-class VoiceCloner:
-    def __init__(self):
-        self.tts = None
-        self.user_sessions = {}
-        self.lock = asyncio.Lock()
-
-    def load_tts(self):
-        if not TTS_OK:
-            return False
-        if self.tts is None:
-            try:
-                self.tts = TTS("tts_models/multilingual/multi-dataset/xtts_v2", gpu=False)
-            except Exception as e:
-                print(f"TTS load error: {e}")
-                return False
+def convert_audio(src, dst, *options):
+    try:
+        subprocess.run(["ffmpeg", "-y", "-i", src, *options, dst], capture_output=True, check=True)
         return True
+    except (OSError, subprocess.CalledProcessError) as e:
+        print(f"ffmpeg error: {e}")
+        return False
 
-    def clone(self, voice_path, text):
-        if not self.load_tts():
-            return None, "TTS failed"
-        out_path = f"{OUTPUT_DIR}/clone_{uuid.uuid4().hex}.wav"
+
+def load_tts():
+    global tts_instance
+    if not TTS_OK:
+        return False
+    if tts_instance is None:
         try:
-            self.tts.tts_to_file(text=text, speaker_wav=voice_path, language="ar", file_path=out_path)
-            return out_path, "success"
+            tts_instance = TTS("tts_models/multilingual/multi-dataset/xtts_v2", gpu=False)
         except Exception as e:
-            return None, str(e)
+            print(f"TTS load error: {e}")
+            return False
+    return True
 
 
-cloner = VoiceCloner()
+def clone_voice(voice_path, text):
+    if not load_tts():
+        return None, "TTS failed"
+    out_path = f"{OUTPUT_DIR}/clone_{uuid.uuid4().hex}.wav"
+    try:
+        tts_instance.tts_to_file(text=text, speaker_wav=voice_path, language="ar", file_path=out_path)
+        return out_path, "success"
+    except Exception as e:
+        return None, str(e)
 
 
-def seconds(duration):
-    return duration.total_seconds() if hasattr(duration, "total_seconds") else duration
+def unsubscribed_markup() -> types.InlineKeyboardMarkup:
+    markup = types.InlineKeyboardMarkup()
+    markup.add(types.InlineKeyboardButton("المطور + @rkpkk", url=DEV_URL))
+    return markup
 
 
-def unsubscribed_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("المطور + @rkpkk", url=DEV_URL)]
-    ])
+def admin_panel_markup() -> types.InlineKeyboardMarkup:
+    markup = types.InlineKeyboardMarkup()
+    markup.add(types.InlineKeyboardButton("➕ إضافة مشترك", callback_data="admin_add_sub"))
+    markup.add(types.InlineKeyboardButton("➖ حذف مشترك", callback_data="admin_del_sub"))
+    markup.add(types.InlineKeyboardButton("📋 عرض المشتركين", callback_data="admin_list_sub"))
+    return markup
 
 
-def admin_panel_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("➕ إضافة مشترك", callback_data="admin_add_sub")],
-        [InlineKeyboardButton("➖ حذف مشترك", callback_data="admin_del_sub")],
-        [InlineKeyboardButton("📋 عرض المشتركين", callback_data="admin_list_sub")],
-    ])
+def send_unsubscribed_notice(chat_id: int, bot_obj: telebot.TeleBot) -> None:
+    bot_obj.send_message(
+        chat_id,
+        "⚠️ لا يمكنك استخدام البوت.انتَ ما مشترك!",
+        reply_markup=unsubscribed_markup(),
+    )
 
 
-async def send_unsubscribed_notice(update: Update) -> None:
-    text = "⚠️ لا يمكنك استخدام البوت.انتَ ما مشترك!"
-    if update.callback_query:
-        await update.callback_query.message.reply_text(text, reply_markup=unsubscribed_keyboard())
-    elif update.message:
-        await update.message.reply_text(text, reply_markup=unsubscribed_keyboard())
+bot = telebot.TeleBot(TOKEN)
 
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
+@bot.message_handler(commands=["start"])
+def start_cmd(message: types.Message):
+    user = message.from_user
     if not is_authorized(user.id):
-        await send_unsubscribed_notice(update)
+        send_unsubscribed_notice(message.chat.id, bot)
         return
 
-    keyboard = [[
-        InlineKeyboardButton("استنساخ الصوت", callback_data="clone"),
-        InlineKeyboardButton("المطور + @rkpkk", url=DEV_URL),
-    ]]
-    await update.message.reply_text(
+    markup = types.InlineKeyboardMarkup()
+    markup.row(
+        types.InlineKeyboardButton("استنساخ الصوت", callback_data="clone"),
+        types.InlineKeyboardButton("المطور + @rkpkk", url=DEV_URL),
+    )
+    bot.send_message(
+        message.chat.id,
         f"اهلا بك في بوت استنساخ الاصوات ({user.first_name})\n"
         "- علما يجب ان تكون الصوتيه بين 10-30 ثانيه -\n"
         "- ارسل الصوتيه ثم بعدها النص -",
-        reply_markup=InlineKeyboardMarkup(keyboard),
+        reply_markup=markup,
     )
 
 
-async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    if user.id not in ADMIN_IDS:
-        await send_unsubscribed_notice(update)
+@bot.message_handler(commands=["admin"])
+def admin_cmd(message: types.Message):
+    user_id = message.from_user.id
+    if user_id not in ADMIN_IDS:
+        send_unsubscribed_notice(message.chat.id, bot)
         return
 
-    admin_states.pop(user.id, None)
-    await update.message.reply_text(
+    admin_states.pop(user_id, None)
+    bot.send_message(
+        message.chat.id,
         f"👑 لوحة تحكم المطور الأساسي:\n"
         f"عدد المشتركين الحاليين: {len(SUBSCRIBERS)}",
-        reply_markup=admin_panel_keyboard(),
+        reply_markup=admin_panel_markup(),
     )
 
 
-async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
+@bot.message_handler(content_types=["voice"])
+def handle_voice(message: types.Message):
+    user_id = message.from_user.id
     if not is_authorized(user_id):
-        await send_unsubscribed_notice(update)
+        send_unsubscribed_notice(message.chat.id, bot)
         return
 
-    if not 10 <= seconds(update.message.voice.duration) <= 30:
-        await update.message.reply_text("يجب ان تكون الصوتيه بين 10-30 ثانيه", do_quote=True)
+    duration = message.voice.duration or 0
+    if not 10 <= duration <= 30:
+        bot.reply_to(message, "يجب ان تكون الصوتيه بين 10-30 ثانيه")
         return
 
-    file = await context.bot.get_file(update.message.voice.file_id)
+    file_info = bot.get_file(message.voice.file_id)
+    downloaded = bot.download_file(file_info.file_path)
+
     base = f"{TEMP_DIR}/voice_{uuid.uuid4().hex}"
     ogg_path, wav_path = f"{base}.ogg", f"{base}.wav"
     try:
-        await file.download_to_drive(ogg_path)
-        ok = await asyncio.to_thread(AudioProcessor.convert, ogg_path, wav_path, "-ac", "1", "-ar", "22050")
+        with open(ogg_path, "wb") as f:
+            f.write(downloaded)
+        ok = convert_audio(ogg_path, wav_path, "-ac", "1", "-ar", "22050")
     finally:
         remove(ogg_path)
 
     if not ok:
-        await update.message.reply_text("فشل تحويل الصوت، تأكد من تثبيت ffmpeg")
+        bot.send_message(message.chat.id, "فشل تحويل الصوت، تأكد من تثبيت ffmpeg")
         return
 
-    remove(cloner.user_sessions.get(user_id))
-    cloner.user_sessions[user_id] = wav_path
-    await update.message.reply_text("تم استلام الصوتية.\nالان ارسل النص المراد استنساخه.", do_quote=True)
+    remove(user_sessions.get(user_id))
+    user_sessions[user_id] = wav_path
+    bot.reply_to(message, "تم استلام الصوتية.\nالان ارسل النص المراد استنساخه.")
 
 
-async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
+@bot.message_handler(func=lambda m: m.content_type == "text" and not (m.text or "").startswith("/"))
+def handle_text(message: types.Message):
+    user_id = message.from_user.id
     if not is_authorized(user_id):
-        await send_unsubscribed_notice(update)
+        send_unsubscribed_notice(message.chat.id, bot)
         return
 
-    text = update.message.text.strip()
+    text = (message.text or "").strip()
 
-    # إذا كان الأدمن في وضع إضافة أو حذف مشترك
     if user_id in ADMIN_IDS and user_id in admin_states:
         action = admin_states.pop(user_id)
         if not text.lstrip("-").isdigit():
-            await update.message.reply_text("❌ يرجى إرسال آيدي رقمي صحيح للمستخدم.", reply_markup=admin_panel_keyboard())
+            bot.send_message(
+                message.chat.id,
+                "❌ يرجى إرسال آيدي رقمي صحيح للمستخدم.",
+                reply_markup=admin_panel_markup(),
+            )
             return
-        target_id = int(text)
 
+        target_id = int(text)
         if action == "add_sub":
             SUBSCRIBERS.add(target_id)
             save_subscribers(SUBSCRIBERS)
-            await update.message.reply_text(f"✅ تم إضافة المشترك بنجاح: `{target_id}`", parse_mode="Markdown", reply_markup=admin_panel_keyboard())
+            bot.send_message(
+                message.chat.id,
+                f"✅ تم إضافة المشترك بنجاح: `{target_id}`",
+                parse_mode="Markdown",
+                reply_markup=admin_panel_markup(),
+            )
             return
 
         if action == "del_sub":
             if target_id in SUBSCRIBERS:
                 SUBSCRIBERS.remove(target_id)
                 save_subscribers(SUBSCRIBERS)
-                await update.message.reply_text(f"🗑️ تم حذف المشترك: `{target_id}`", parse_mode="Markdown", reply_markup=admin_panel_keyboard())
+                bot.send_message(
+                    message.chat.id,
+                    f"🗑️ تم حذف المشترك: `{target_id}`",
+                    parse_mode="Markdown",
+                    reply_markup=admin_panel_markup(),
+                )
             else:
-                await update.message.reply_text(f"⚠️ المستخدم `{target_id}` غير موجود في قائمة المشتركين.", parse_mode="Markdown", reply_markup=admin_panel_keyboard())
+                bot.send_message(
+                    message.chat.id,
+                    f"⚠️ المستخدم `{target_id}` غير موجود في قائمة المشتركين.",
+                    parse_mode="Markdown",
+                    reply_markup=admin_panel_markup(),
+                )
             return
 
-    voice_path = cloner.user_sessions.pop(user_id, None)
+    voice_path = user_sessions.pop(user_id, None)
     if not voice_path:
-        await update.message.reply_text("ارسل الصوتية اولا")
+        bot.send_message(message.chat.id, "ارسل الصوتية اولا")
         return
 
-    await update.message.reply_text("جاري استنساخ الصوت...")
+    bot.send_message(message.chat.id, "جاري استنساخ الصوت...")
     out_path = mp3_path = None
     try:
-        async with cloner.lock:
-            out_path, status = await asyncio.to_thread(cloner.clone, voice_path, text)
+        with clone_lock:
+            out_path, status = clone_voice(voice_path, text)
         if not out_path:
-            await update.message.reply_text(f"خطأ: {status}")
+            bot.send_message(message.chat.id, f"خطأ: {status}")
             return
 
         mp3_path = out_path.replace(".wav", ".mp3")
-        if not await asyncio.to_thread(AudioProcessor.convert, out_path, mp3_path, "-c:a", "libmp3lame"):
-            await update.message.reply_text("فشل تحويل الصوت")
+        if not convert_audio(out_path, mp3_path, "-c:a", "libmp3lame"):
+            bot.send_message(message.chat.id, "فشل تحويل الصوت")
             return
 
-        await update.message.reply_text("تم استنساخ الصوت", do_quote=True)
+        bot.reply_to(message, "تم استنساخ الصوت")
         with open(mp3_path, "rb") as f:
-            await update.message.reply_audio(audio=f, filename=os.path.basename(mp3_path), caption=f"المبرمج: {DEV}")
+            bot.send_audio(
+                message.chat.id,
+                audio=f,
+                caption=f"المبرمج: {DEV}",
+            )
     finally:
         remove(voice_path, out_path, mp3_path)
 
 
-async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    user_id = query.from_user.id
+@bot.callback_query_handler(func=lambda call: True)
+def callback_handler(call: types.CallbackQuery):
+    user_id = call.from_user.id
+    bot.answer_callback_query(call.id)
 
     if not is_authorized(user_id):
-        await send_unsubscribed_notice(update)
+        send_unsubscribed_notice(call.message.chat.id, bot)
         return
 
-    data = query.data
-
+    data = call.data
     if data == "clone":
-        await query.message.reply_text("أرسل الصوتية المطلوبة:")
+        bot.send_message(call.message.chat.id, "أرسل الصوتية المطلوبة:")
         return
 
     if user_id not in ADMIN_IDS:
@@ -274,29 +291,35 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data == "admin_add_sub":
         admin_states[user_id] = "add_sub"
-        await query.message.reply_text("أرسل آيدي (ID) المستخدم الذي تريد إضافته كمشترك:")
+        bot.send_message(call.message.chat.id, "أرسل آيدي (ID) المستخدم الذي تريد إضافته كمشترك:")
     elif data == "admin_del_sub":
         admin_states[user_id] = "del_sub"
-        await query.message.reply_text("أرسل آيدي (ID) المستخدم الذي تريد حذفه من المشتركين:")
+        bot.send_message(call.message.chat.id, "أرسل آيدي (ID) المستخدم الذي تريد حذفه من المشتركين:")
     elif data == "admin_list_sub":
         if not SUBSCRIBERS:
-            await query.message.reply_text("لا يوجد مشتركين حالياً.", reply_markup=admin_panel_keyboard())
+            bot.send_message(
+                call.message.chat.id,
+                "لا يوجد مشتركين حالياً.",
+                reply_markup=admin_panel_markup(),
+            )
         else:
             lines = "\n".join(f"• `{uid}`" for uid in sorted(SUBSCRIBERS))
-            await query.message.reply_text(f"📋 قائمة المشتركين ({len(SUBSCRIBERS)}):\n{lines}", parse_mode="Markdown", reply_markup=admin_panel_keyboard())
+            bot.send_message(
+                call.message.chat.id,
+                f"📋 قائمة المشتركين ({len(SUBSCRIBERS)}):\n{lines}",
+                parse_mode="Markdown",
+                reply_markup=admin_panel_markup(),
+            )
 
 
 def main():
-    app = (
-        Application.builder()
-        .token(TOKEN)
-        .connect_timeout(30)
-        .read_timeout(30)
-        .write_timeout(60)
-        .get_updates_read_timeout(40)
-        .build()
-    )
-    app.add_handler(CommandHandler("start", start))
+    print("Bot running by @rkpkk")
+    bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=40)
+
+
+if __name__ == "__main__":
+    main()
+andHandler("start", start))
     app.add_handler(CommandHandler("admin", admin_command))
     app.add_handler(MessageHandler(filters.VOICE, handle_voice))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
