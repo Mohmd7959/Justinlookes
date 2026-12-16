@@ -1,12 +1,19 @@
 import json
 import os
-import subprocess
 import threading
 import uuid
 from pathlib import Path
 
+import ffmpeg
+import static_ffmpeg
 import telebot
 from telebot import types
+
+# إضافة مسارات ffmpeg / ffprobe الموفرة عبر static_ffmpeg تلقائياً
+try:
+    static_ffmpeg.add_paths(weak=True)
+except Exception as e:
+    print(f"static_ffmpeg setup warning: {e}")
 
 try:
     from TTS.api import TTS
@@ -64,12 +71,41 @@ def remove(*paths):
             os.remove(path)
 
 
-def convert_audio(src, dst, *options):
+def convert_to_wav(src: str, dst: str) -> bool:
     try:
-        subprocess.run(["ffmpeg", "-y", "-i", src, *options, dst], capture_output=True, check=True)
+        (
+            ffmpeg
+            .input(src)
+            .output(dst, ac=1, ar=22050)
+            .overwrite_output()
+            .run(quiet=True)
+        )
         return True
-    except (OSError, subprocess.CalledProcessError) as e:
-        print(f"ffmpeg error: {e}")
+    except ffmpeg.Error as e:
+        stderr_msg = e.stderr.decode("utf-8", errors="ignore") if getattr(e, "stderr", None) else str(e)
+        print(f"ffmpeg error (wav): {stderr_msg}")
+        return False
+    except Exception as e:
+        print(f"convert_to_wav error: {e}")
+        return False
+
+
+def convert_to_mp3(src: str, dst: str) -> bool:
+    try:
+        (
+            ffmpeg
+            .input(src)
+            .output(dst, acodec="libmp3lame")
+            .overwrite_output()
+            .run(quiet=True)
+        )
+        return True
+    except ffmpeg.Error as e:
+        stderr_msg = e.stderr.decode("utf-8", errors="ignore") if getattr(e, "stderr", None) else str(e)
+        print(f"ffmpeg error (mp3): {stderr_msg}")
+        return False
+    except Exception as e:
+        print(f"convert_to_mp3 error: {e}")
         return False
 
 
@@ -179,12 +215,12 @@ def handle_voice(message: types.Message):
     try:
         with open(ogg_path, "wb") as f:
             f.write(downloaded)
-        ok = convert_audio(ogg_path, wav_path, "-ac", "1", "-ar", "22050")
+        ok = convert_to_wav(ogg_path, wav_path)
     finally:
         remove(ogg_path)
 
     if not ok:
-        bot.send_message(message.chat.id, "فشل تحويل الصوت، تأكد من تثبيت ffmpeg")
+        bot.send_message(message.chat.id, "فشل تحويل الصوت")
         return
 
     remove(user_sessions.get(user_id))
@@ -257,7 +293,7 @@ def handle_text(message: types.Message):
             return
 
         mp3_path = out_path.replace(".wav", ".mp3")
-        if not convert_audio(out_path, mp3_path, "-c:a", "libmp3lame"):
+        if not convert_to_mp3(out_path, mp3_path):
             bot.send_message(message.chat.id, "فشل تحويل الصوت")
             return
 
