@@ -319,14 +319,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-andHandler("start", start))
-    app.add_handler(CommandHandler("admin", admin_command))
-    app.add_handler(MessageHandler(filters.VOICE, handle_voice))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
-    app.add_handler(CallbackQueryHandler(callback_handler))
-    print("Bot running by @rkpkk")
-    app.run_polling(bootstrap_retries=-1)
-
-
-if __name__ == "__main__":
-    main()
